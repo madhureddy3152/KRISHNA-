@@ -1,0 +1,228 @@
+stages:
+
+  - build-backend
+
+  - build-frontend
+
+  - deploy
+ 
+variables:
+
+  DOCKER_BUILDKIT: "1"
+
+  COMPOSE_DOCKER_CLI_BUILD: "1"
+
+  APP_PATH: "/home/ubuntu/scalozitsm_test"
+
+  DEPLOY_BRANCH: "main"
+
+  FRONTEND_CONTAINER: "scalozitsm_frontend"
+
+  WEB_ROOT: "/home/ubuntu/scalozitsm_test/frontend/build"
+
+  RUNNER_TAG: "docker"
+
+  COMPOSE_PROJECT_NAME: "scalozitsm_test"
+
+  VITE_API_URL: "/api/v1"
+
+  REACT_APP_API_BASE_URL: "/api/v1"
+
+  VITE_WORKSPACE_URL: "https://workspacetest.scaloz.com"
+
+  GIT_DEPTH: "1"
+before_script:
+
+  - cd "$APP_PATH"
+
+  - git config --global --add safe.directory "$APP_PATH"
+
+  - git config --global --add safe.directory "$CI_PROJECT_DIR"
+
+  - git remote set-url origin "$CI_REPOSITORY_URL" 2>/dev/null || true
+
+  - git fetch "$CI_REPOSITORY_URL" || git fetch "$CI_PROJECT_DIR" || git fetch origin
+
+  - git reset --hard "$CI_COMMIT_SHA"
+
+  - echo "=== Checking runner disk space before cleanup ==="
+
+  - df -h / || true
+
+  - echo "=== Cleaning docker build cache, containers, and dangling images ==="
+
+  - docker builder prune -af 2>/dev/null || true
+
+  - docker image prune -af 2>/dev/null || true
+
+  - docker container prune -f 2>/dev/null || true
+
+  - rm -rf /tmp/* /var/tmp/* 2>/dev/null || true
+
+  - echo "=== Checking runner disk space after cleanup ==="
+
+  - df -h / || true
+ 
+build-backend:
+
+  stage: build-backend
+
+  tags:
+
+    - $RUNNER_TAG
+
+  script:
+
+    - |
+
+      if docker compose version >/dev/null 2>&1; then
+
+        docker compose build backend
+
+      else
+
+        docker-compose build backend
+
+      fi
+
+  only:
+
+    - main
+ 
+build-frontend:
+
+  stage: build-frontend
+
+  tags:
+
+    - $RUNNER_TAG
+
+  script:
+
+    - |
+
+      if docker compose version >/dev/null 2>&1; then
+
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker compose build frontend
+
+      else
+
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker-compose build frontend
+
+      fi
+
+  only:
+
+    - main
+ 
+deploy:
+
+  stage: deploy
+
+  tags:
+
+    - $RUNNER_TAG
+
+  script:
+
+    - |
+      set -euo pipefail
+
+      if docker compose version >/dev/null 2>&1; then
+        echo "Using Docker Compose V2"
+
+        echo "Building backend image prior to database preflight and migrations..."
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker compose build backend
+
+        echo "Running read-only database preflight validation..."
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker compose run --rm --no-deps backend python alembic/preflight.py
+
+        echo "Applying explicit database schema migrations..."
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker compose run --rm --no-deps backend alembic upgrade head
+
+        echo "Verifying migrated Alembic revision matches expected head..."
+        CURRENT_REV=$(VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker compose run --rm --no-deps backend alembic current)
+        EXPECTED_HEAD=$(VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker compose run --rm --no-deps backend alembic heads)
+        echo "Alembic current: $CURRENT_REV"
+        echo "Alembic expected head: $EXPECTED_HEAD"
+        echo "$CURRENT_REV" | grep -q "(head)"
+
+        echo "Recreating application containers after verified migration..."
+        docker rm -f "$FRONTEND_CONTAINER" || true
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker compose down --remove-orphans
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker compose up -d --force-recreate
+
+        echo "Verifying backend application container health..."
+        HEALTH_OK=0
+        for _attempt in $(seq 1 15); do
+          if docker compose exec -T backend python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=5)" >/dev/null 2>&1; then
+            HEALTH_OK=1
+            break
+          fi
+          sleep 2
+        done
+        test "$HEALTH_OK" -eq 1
+      else
+        echo "Using Docker Compose V1"
+
+        echo "Building backend image prior to database preflight and migrations..."
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker-compose build backend
+
+        echo "Running read-only database preflight validation..."
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker-compose run --rm --no-deps backend python alembic/preflight.py
+
+        echo "Applying explicit database schema migrations..."
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker-compose run --rm --no-deps backend alembic upgrade head
+
+        echo "Verifying migrated Alembic revision matches expected head..."
+        CURRENT_REV=$(VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker-compose run --rm --no-deps backend alembic current)
+        EXPECTED_HEAD=$(VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker-compose run --rm --no-deps backend alembic heads)
+        echo "Alembic current: $CURRENT_REV"
+        echo "Alembic expected head: $EXPECTED_HEAD"
+        echo "$CURRENT_REV" | grep -q "(head)"
+
+        echo "Recreating application containers after verified migration..."
+        docker rm -f "$FRONTEND_CONTAINER" || true
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker-compose down --remove-orphans
+        VITE_API_URL="$VITE_API_URL" REACT_APP_API_BASE_URL="$REACT_APP_API_BASE_URL" docker-compose up -d --force-recreate
+
+        echo "Verifying backend application container health..."
+        HEALTH_OK=0
+        for _attempt in $(seq 1 15); do
+          if docker-compose exec -T backend python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=5)" >/dev/null 2>&1; then
+            HEALTH_OK=1
+            break
+          fi
+          sleep 2
+        done
+        test "$HEALTH_OK" -eq 1
+      fi
+ 
+    - |
+
+      FRONTEND_CID=$(docker ps -q -f "name=$FRONTEND_CONTAINER" | head -n 1)
+
+      if [ -n "$FRONTEND_CID" ]; then
+
+        echo "Syncing frontend build to $WEB_ROOT..."
+
+        mkdir -p ./temp_html
+
+        docker cp "$FRONTEND_CID":/usr/share/nginx/html/. ./temp_html/
+
+        docker run --rm -u 0:0 -v "$PWD/temp_html:/src" -v "$WEB_ROOT:/target" alpine sh -c "rm -rf /target/* && cp -a /src/. /target/ && chmod -R 755 /target"
+
+        rm -rf ./temp_html
+
+      fi
+ 
+    # Auto-clean disk storage on EC2
+    - docker image prune -af 2>/dev/null || true
+
+    - docker builder prune -af 2>/dev/null || true
+
+  only:
+
+    - main
+
+ 
